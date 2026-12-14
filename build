@@ -25,6 +25,7 @@ trap 'rm -rf "$WORKDIR"' EXIT
 
 command -v qm >/dev/null || { echo "run this on the Proxmox host" >&2; exit 1; }
 command -v virt-customize >/dev/null || { echo "apt install libguestfs-tools first" >&2; exit 1; }
+command -v gpg >/dev/null || { echo "apt install gpg first" >&2; exit 1; }
 # The raw image + customization write several GB of real data into WORKDIR,
 # which on Proxmox is usually the host root filesystem — a full root FS takes
 # down the node, so bail out up front if there isn't headroom.
@@ -58,6 +59,13 @@ grep -qE '^(ssh-|sk-)' sshkeys.pub || { echo "no SSH keys returned for github us
 echo "==> downloading $IMAGE_URL"
 wget -q "$IMAGE_URL" -O "$IMAGE.qcow2"
 wget -q "${IMAGE_URL%/*}/SHA256SUMS" -O SHA256SUMS
+wget -q "${IMAGE_URL%/*}/SHA256SUMS.gpg" -O SHA256SUMS.gpg
+# Ubuntu Cloud Image Automatic Signing Key (2012) — fingerprint verified against
+# https://cloud-images.ubuntu.com/releases/streams/v1/com.ubuntu.cloud:released:download.sjson
+gpg --quiet --keyserver hkps://keyserver.ubuntu.com \
+    --recv-keys 843938DF228D22F7B3742BC0D94AA3F0EFE21092 2>/dev/null
+gpg --quiet --verify SHA256SUMS.gpg SHA256SUMS \
+  || { echo "SHA256SUMS GPG verification failed — aborting" >&2; exit 1; }
 EXPECTED_SHA="$(awk -v img="$IMAGE" '{f=$2; sub(/^\*/,"",f)} f==img {print $1}' SHA256SUMS)"
 [ -n "$EXPECTED_SHA" ] || { echo "no SHA256 listed for $IMAGE in SHA256SUMS" >&2; exit 1; }
 ACTUAL_SHA="$(sha256sum "$IMAGE.qcow2" | awk '{print $1}')"
