@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Build an Ubuntu cloud-init template on Proxmox — download to template.
+# Run on the Proxmox host as root. See the sections above for what each step does.
+set -euo pipefail
+
+# ---- config (edit in place; every line can still be overridden per run
+# ---- via the environment, e.g. VMID=1001 ./make-template.sh) -------------
+# Deliberate: VMID 1000 is the standing template slot. If it's occupied the
+# guard aborts up front so you destroy the old template before building.
+: "${VMID:=1000}"
+: "${TEMPLATE_NAME:=ubuntu-resolute-$(date +%Y%m%d)}"
+: "${STORAGE:=local-zfs}"
+: "${DISK_GB:=10}"
+: "${TIMEZONE:=America/Chicago}"
+: "${IMAGE:=resolute-server-cloudimg-amd64v3.img}"
+: "${IMAGE_URL:=https://cloud-images.ubuntu.com/resolute/current/${IMAGE}}"
+: "${GITHUB_USER:=lostapathy}"
+: "${CIUSER:=joe}"
+: "${BRIDGE:=vmbr0}"
+: "${TAGS:=noalerts,nobackup}"
+: "${EXTRA_PKGS:=qemu-guest-agent,docker.io,docker-compose-v2,docker-buildx}"
+WORKDIR="$(mktemp -d /tmp/pve-tmpl.XXXX)"
+trap 'rm -rf "$WORKDIR"' EXIT
+
+command -v qm >/dev/null || { echo "run this on the Proxmox host" >&2; exit 1; }
+command -v virt-customize >/dev/null || { echo "apt install libguestfs-tools first" >&2; exit 1; }
+# Fail immediately if the VMID is taken ANYWHERE in the cluster (qemu or LXC,
+# any node). qm config only sees this node's qemu configs, so ask the cluster
+# API instead — this is the same check qm create enforces, just done up front.
+OCCUPANT="$(pvesh get /cluster/resources --type vm --output-format json 2>/dev/null \
+  | python3 -c 'import json,sys
+try: rs = json.load(sys.stdin)
+except Exception: rs = []
+for r in rs:
+    if r.get("vmid") == int(sys.argv[1]):
+        print(r.get("type","?") + " \"" + str(r.get("name","")) + "\" on node " + str(r.get("node","?")))
+        break' "$VMID")"
+if [ -n "$OCCUPANT" ]; then
+  echo "VMID $VMID is already in use: $OCCUPANT" >&2
+  exit 1
+fi
+
+cd "$WORKDIR"
+
+# ---- 0. SSH keys from the GitHub profile ----------------------------------
+echo "==> fetching SSH keys from github.com/${GITHUB_USER}"
+curl -fsSL --max-time 15 "https://github.com/${GITHUB_USER}.keys" -o sshkeys.pub
+grep -qE '^(ssh-|sk-)' sshkeys.pub || { echo "no SSH keys returned for github user '$GITHUB_USER'" >&2; exit 1; }
+
+# ---- 1. download the cloud image ----------------------------------------
+echo "==> downloading $IMAGE_URL"
+wget -q "$IMAGE_URL" -O "$IMAGE.qcow2"
+
+# ---- 2. convert to raw; grow disk + partition + filesystem ----------------
+# The cloud image is qcow2; parted only understands raw (running it on the
+# qcow2 produces garbage), and qm importdisk takes raw anyway. Growing the
+# disk alone is NOT enough: the partition/filesystem stay at the stock size
+# and installing docker + dist-upgrade fails "No space left on device"
+# (virt-customize does not grow the filesystem for you). Ubuntu cloud image
+# layout: sda13=/boot, sda14=bios_grub, sda15=ESP, sda1=/ physically LAST,
+# so the root partition can be extended to the end of the disk.
+# Do NOT use virt-resize here: it renumbers partitions and breaks the boot.
+echo "==> converting to raw and resizing to ${DISK_GB}G"
+qemu-img convert -f qcow2 -O raw "$IMAGE.qcow2" "$IMAGE"
+rm -f "$IMAGE.qcow2"
+qemu-img resize "$IMAGE" "${DISK_GB}G"
+# find the root device via inspection: inspect-os prints one line per OS
+# found, each being that OS's root filesystem device (e.g. /dev/sda1)
+ROOT_DEV="$(guestfish --ro -a "$IMAGE" run : inspect-os)"
+case "$ROOT_DEV" in
+  /dev/sd[a-z][0-9]*) ;;
+  *) echo "unexpected root device: '$ROOT_DEV'" >&2; exit 1 ;;
+esac
+ROOT_PARTNO="${ROOT_DEV##*/}"; ROOT_PARTNO="${ROOT_PARTNO//[!0-9]/}"
+echo "==> extending $ROOT_DEV (partition $ROOT_PARTNO) to fill the disk"
+# qemu-img resize leaves the backup GPT off the new end; parted raises
+# 'Fix/Ignore?' when resizepart runs, so the scripted input order is:
+# resizepart -> Fix -> partition number -> end -> quit
+printf 'resizepart\nFix\n%s\n100%%\nquit\n' "$ROOT_PARTNO" \
+  | parted ---pretend-input-tty "$IMAGE"
+guestfish --rw -a "$IMAGE" run : resize2fs "$ROOT_DEV"
+
+# ---- 3. customize offline with virt-customize ----------------------------
+echo "==> customizing image (this takes a while)"
+virt-customize -a "$IMAGE" \
+  --install "$EXTRA_PKGS" \
+  --uninstall open-vm-tools,snapd \
+  --timezone "$TIMEZONE" \
+  --run-command "adduser --disabled-password --gecos '' $CIUSER && usermod -aG docker $CIUSER" \
+  --run-command 'apt-get dist-upgrade -y' \
+  --run-command 'apt-get autoremove --purge -y' \
+  --run-command 'apt-get clean' \
+  --run-command 'apt-mark hold snapd' \
+  --truncate /etc/machine-id
+
+# ---- 2. create the VM shell (no disk, no CD) ------------------------------
+echo "==> creating VM $VMID ($TEMPLATE_NAME)"
+qm create "$VMID" --name "$TEMPLATE_NAME" --machine q35 --bios ovmf \
+  --cpu x86-64-v4 --memory 2048 --cores 2 --net0 "virtio,bridge=${BRIDGE}" \
+  --efidisk0 "${STORAGE}:0,efitype=4m" --ostype l26 --tags "$TAGS"
+
+# ---- 4. import and attach the disk ---------------------------------------
+echo "==> importing disk"
+# capture the volume importdisk actually created — the name is NOT predictable
+# (the EFI disk from qm create usually takes vm-<id>-disk-0, so the imported
+# disk often lands as disk-1; hardcoding disk-0 would attach the EFI disk!)
+IMPORT_OUT="$(qm importdisk "$VMID" "$IMAGE" "$STORAGE" 2>&1)"
+printf '%s\n' "$IMPORT_OUT"
+DISK_VOL="$(printf '%s\n' "$IMPORT_OUT" \
+  | sed -n "s/.*successfully imported disk '\([^']*\)'.*/\1/p" | tail -1)"
+[ -n "$DISK_VOL" ] || { echo "could not determine imported disk volume" >&2; exit 1; }
+qm set "$VMID" --scsihw virtio-scsi-single --scsi0 "${DISK_VOL},ssd=1,discard=on"
+
+# ---- 5. cloud-init ---------------------------------------------------------
+echo "==> cloud-init"
+qm set "$VMID" --ide0 "${STORAGE}:cloudinit" \
+  --ciuser "$CIUSER" --ipconfig0 ip=dhcp \
+  --sshkeys sshkeys.pub --boot order=scsi0 \
+  --agent enabled=1
+
+# ---- 6. convert to template ------------------------------------------------
+echo "==> converting to template"
+qm template "$VMID"
+echo "done: template $VMID ($TEMPLATE_NAME)"
