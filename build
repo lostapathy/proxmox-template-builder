@@ -10,7 +10,7 @@ set -euo pipefail
 : "${VMID:=1000}"
 : "${TEMPLATE_NAME:=ubuntu-resolute-$(date +%Y%m%d)}"
 : "${STORAGE:=local-zfs}"
-: "${DISK_GB:=10}"
+: "${DISK_GB:=32}"
 : "${TIMEZONE:=America/Chicago}"
 : "${IMAGE:=resolute-server-cloudimg-amd64v3.img}"
 : "${IMAGE_URL:=https://cloud-images.ubuntu.com/resolute/current/${IMAGE}}"
@@ -19,11 +19,18 @@ set -euo pipefail
 : "${BRIDGE:=vmbr0}"
 : "${TAGS:=noalerts,nobackup}"
 : "${EXTRA_PKGS:=qemu-guest-agent,docker.io,docker-compose-v2,docker-buildx}"
+: "${MIN_FREE_GB:=8}"
 WORKDIR="$(mktemp -d /tmp/pve-tmpl.XXXX)"
 trap 'rm -rf "$WORKDIR"' EXIT
 
 command -v qm >/dev/null || { echo "run this on the Proxmox host" >&2; exit 1; }
 command -v virt-customize >/dev/null || { echo "apt install libguestfs-tools first" >&2; exit 1; }
+# The raw image + customization write several GB of real data into WORKDIR,
+# which on Proxmox is usually the host root filesystem — a full root FS takes
+# down the node, so bail out up front if there isn't headroom.
+FREE_GB="$(df -Pk "$WORKDIR" | awk 'NR==2 {print int($4/1024/1024)}')"
+[ "$FREE_GB" -ge "$MIN_FREE_GB" ] \
+  || { echo "only ${FREE_GB}G free at $WORKDIR — need ${MIN_FREE_GB}G (set MIN_FREE_GB or point WORKDIR at bigger storage)" >&2; exit 1; }
 # Fail immediately if the VMID is taken ANYWHERE in the cluster (qemu or LXC,
 # any node). qm config only sees this node's qemu configs, so ask the cluster
 # API instead — this is the same check qm create enforces, just done up front.
@@ -47,9 +54,15 @@ echo "==> fetching SSH keys from github.com/${GITHUB_USER}"
 curl -fsSL --max-time 15 "https://github.com/${GITHUB_USER}.keys" -o sshkeys.pub
 grep -qE '^(ssh-|sk-)' sshkeys.pub || { echo "no SSH keys returned for github user '$GITHUB_USER'" >&2; exit 1; }
 
-# ---- 1. download the cloud image ----------------------------------------
+# ---- 1. download the cloud image (verified against published SHA256SUMS) --
 echo "==> downloading $IMAGE_URL"
 wget -q "$IMAGE_URL" -O "$IMAGE.qcow2"
+wget -q "${IMAGE_URL%/*}/SHA256SUMS" -O SHA256SUMS
+EXPECTED_SHA="$(awk -v img="$IMAGE" '{f=$2; sub(/^\*/,"",f)} f==img {print $1}' SHA256SUMS)"
+[ -n "$EXPECTED_SHA" ] || { echo "no SHA256 listed for $IMAGE in SHA256SUMS" >&2; exit 1; }
+ACTUAL_SHA="$(sha256sum "$IMAGE.qcow2" | awk '{print $1}')"
+[ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] \
+  || { echo "SHA256 mismatch for $IMAGE — refusing to build" >&2; exit 1; }
 
 # ---- 2. convert to raw; grow disk + partition + filesystem ----------------
 # The cloud image is qcow2; parted only understands raw (running it on the

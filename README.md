@@ -27,7 +27,7 @@ script. Override any knob per run via the environment:
 | `VMID` | `1000` | VMID to build as — the standing template slot; the guard aborts up front if it's occupied anywhere in the cluster, prompting you to destroy the old template first |
 | `TEMPLATE_NAME` | `ubuntu-resolute-<yyyymmdd>` | Template name; date slug auto-added |
 | `STORAGE` | `local-zfs` | Storage for the imported disk, EFI disk, and cloud-init drive |
-| `DISK_GB` | `10` | Root fs is grown to this **before** customizing (stock image is ~2.3 GB — too small for docker + upgrades). No qcow2 reconversion needed: the raw file is sparse and `qm importdisk` lands it on ZFS, which is COW/sparse anyway |
+| `DISK_GB` | `32` | Root fs is grown to this **before** customizing (stock image is ~2.3 GB — too small for docker + upgrades). No qcow2 reconversion needed: the raw file is sparse and `qm importdisk` lands it on ZFS, which is COW/sparse anyway |
 | `TIMEZONE` | `America/Chicago` | Baked into the image (clones need no cloud-init tz) |
 | `IMAGE` / `IMAGE_URL` | resolute amd64v3 current | Cloud image to build from |
 | `GITHUB_USER` | `lostapathy` | SSH keys pulled from `https://github.com/<user>.keys` |
@@ -35,12 +35,14 @@ script. Override any knob per run via the environment:
 | `BRIDGE` | `vmbr0` | bridge for `net0` |
 | `TAGS` | `noalerts,nobackup` | Proxmox tags applied to the template (clones inherit them) |
 | `EXTRA_PKGS` | qemu-guest-agent, docker.io, docker-compose-v2, docker-buildx | Packages installed into the image |
+| `MIN_FREE_GB` | `8` | Free space required where `WORKDIR` lives (the build writes several GB of real data there — usually the host root FS) |
 
 ## What the script does
 
-1. Preflight: `qm`/`virt-customize` present, VMID free cluster-wide (`pvesh get /cluster/resources`)
+1. Preflight: `qm`/`virt-customize` present, VMID free cluster-wide (`pvesh get /cluster/resources`), enough free space where `WORKDIR` lives
 2. Fetches SSH keys from the GitHub profile (snapshot at build time)
-3. Downloads the qcow2 cloud image, converts to raw, then grows disk + root
+3. Downloads the qcow2 cloud image, verifies it against the published
+   `SHA256SUMS`, converts to raw, then grows disk + root
    partition + filesystem to `DISK_GB` (qemu-img resize + parted resizepart +
    resize2fs — virt-resize is unsafe on Ubuntu cloud images, it renumbers
    partitions and breaks boot)
